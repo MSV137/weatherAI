@@ -1,0 +1,629 @@
+/*************************************************
+ SMART WEATHER AI STATION v2.1
+ ✅ LOCAL SENSORS + ONLINE WEATHER 
+ ✅ ThingSpeak: 8 Fields (Local + Online)
+ ✅ Telegram: Full Report + 3-Day Forecast
+*************************************************/
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <UniversalTelegramBot.h>
+#include <DHT.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <ArduinoJson.h>
+#include <math.h>
+
+// ==================== CONFIGURATION ====================
+const char* WIFI_SSID = "OnePlus Nord CE5";
+const char* WIFI_PASSWORD = "cheppanu";
+
+#define BOT_TOKEN "7995200061:AAG7z2XWohiHvQ3BHpYKHRFsj4oJNuiHOzQ"
+#define CHAT_ID "5831418628"
+
+String THINGSPEAK_API_KEY = "WSBDUPL5QYGDFGHH";  // Update your channel to 8 fields!
+
+// ==================== PINS ====================
+#define DHTPIN 4
+#define DHTTYPE DHT22
+#define MQ135_PIN 34
+#define RAIN_PIN 27
+#define BATTERY_PIN 35
+
+// ==================== OLED ====================
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+// ==================== GLOBALS ====================
+DHT dht(DHTPIN, DHTTYPE);
+WiFiClientSecure secured_client;
+UniversalTelegramBot bot(BOT_TOKEN, secured_client);
+
+#define VOLTAGE_DIVIDER_RATIO 2.0
+
+unsigned long lastAlert = 0;
+unsigned long lastTelegramTime = 0;
+unsigned long lastWiFiCheck = 0;
+unsigned long lastCycle = 0;
+////////////////////////////////
+// ==================== ALERT SYSTEM ====================
+unsigned long lastRainAlert = 0;
+unsigned long lastAQIAlert = 0;
+unsigned long lastTempAlert = 0;
+unsigned long lastBatteryAlert = 0;
+
+const unsigned long ALERT_COOLDOWN_INDIVIDUAL = 1800000; // 30 minutes per alert type
+bool rainAlertActive = false;
+bool aqiAlertActive = false;
+bool tempAlertActive = false;
+bool batteryAlertActive = false;
+////////////////////////////////////////
+
+const unsigned long CYCLE_INTERVAL = 30000;
+const unsigned long TELEGRAM_INTERVAL = 300000;
+const unsigned long ALERT_COOLDOWN = 600000;
+const unsigned long WIFI_CHECK_INTERVAL = 300000;
+
+// ==================== WEATHER DATA ====================
+struct WeatherData {
+  // Local Sensors
+  float localTemp;
+  float humidity;
+  int aqi;
+  bool rainLocal;
+  float battery;
+  int batteryPercent;
+  
+  // Online Weather
+  float onlineTemp;
+  float onlineWind;
+  float forecastMax[3];  // 3-day forecast
+  float forecastMin[3];
+  int forecastRain[3];
+};
+
+float lastTemp = 0;
+float mq135CleanAirBaseline = 0;  // Add this line
+
+// Icons
+const unsigned char sunIcon[] PROGMEM = {0x18,0x18,0x3C,0x3C,0x7E,0x7E,0xDB,0xFF};
+const unsigned char cloudIcon[] PROGMEM = {0x00,0x3C,0x7E,0xFF,0xFF,0x7E,0x3C,0x00};
+const unsigned char rainIcon[] PROGMEM = {0x3C,0x7E,0xFF,0xFF,0x24,0x24,0x48,0x00};
+
+// ==================== WIFI & WEATHER FUNCTIONS ====================
+
+bool connectWiFi() {
+  Serial.println("\n📶 Connecting WiFi...");
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 40) {
+    delay(500); Serial.print("."); attempts++;
+  }
+  
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n✅ WiFi OK | IP: " + WiFi.localIP().toString());
+    secured_client.setInsecure();
+    return true;
+  }
+  Serial.println("\n❌ WiFi Failed");
+  return false;
+}
+
+bool getOnlineWeather(WeatherData& weather) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  
+  Serial.println("🌐 Fetching online weather...");
+  HTTPClient http;
+  
+  String url = "https://api.open-meteo.com/v1/forecast?";
+  url += "latitude=17.6868&longitude=83.2185";  // Visakhapatnam
+  url += "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max";
+  url += "&current_weather=true&timezone=auto";
+  
+  http.begin(url);
+  http.setTimeout(10000);
+  
+  int code = http.GET();
+  if (code == 200) {
+    DynamicJsonDocument doc(8192);
+    DeserializationError error = deserializeJson(doc, http.getString());
+    
+    if (!error) {
+      // Current weather
+      weather.onlineTemp = doc["current_weather"]["temperature"];
+      weather.onlineWind = doc["current_weather"]["windspeed"];
+      
+      // 3-day forecast
+      for (int i = 0; i < 3; i++) {
+        weather.forecastMax[i] = doc["daily"]["temperature_2m_max"][i];
+        weather.forecastMin[i] = doc["daily"]["temperature_2m_min"][i];
+        weather.forecastRain[i] = doc["daily"]["precipitation_probability_max"][i];
+      }
+      
+      Serial.printf("✅ Online: %.1f°C | Wind: %.1f km/h\n", 
+                    weather.onlineTemp, weather.onlineWind);
+      http.end();
+      return true;
+    }
+  }
+  http.end();
+  Serial.println("❌ Online weather failed");
+  return false;
+}
+
+// ==================== SENSOR FUNCTIONS ====================
+
+
+
+int batteryPercent(float voltage) {
+  int percent = map((int)(voltage * 100), 300, 420, 0, 100);
+  return constrain(percent, 0, 100);
+}
+
+float predictRain(float t, float h, float wind, bool rain) {
+  float z = -7.5 + (-0.06*t) + (0.11*h) + (0.05*wind) + (2.8*rain);
+  return constrain(100.0 / (1.0 + exp(-z)), 0, 100);
+}
+
+WeatherData readAllSensors() {
+  WeatherData data = {0};
+  
+  // DHT22
+  for (int i = 0; i < 3; i++) {
+    data.localTemp = dht.readTemperature();
+    data.humidity = dht.readHumidity();
+    if (!isnan(data.localTemp) && !isnan(data.humidity)) break;
+    delay(500);
+  }
+  
+  if (isnan(data.localTemp)) {
+    data.localTemp = 25.0; data.humidity = 60.0;
+  }
+  
+  // Rain
+  data.rainLocal = digitalRead(RAIN_PIN) == LOW;
+  
+  // 🔥 FIXED MQ135 AQI
+  data.aqi = readMQ135AQI(mq135CleanAirBaseline);
+  
+  // Battery
+  float battRaw = 0;
+  for (int i = 0; i < 10; i++) {
+    battRaw += analogRead(BATTERY_PIN);
+    delay(5);
+  }
+  data.battery = (battRaw / 10.0) * (3.3 / 4095.0) * VOLTAGE_DIVIDER_RATIO;
+  data.batteryPercent = batteryPercent(data.battery);
+  
+  return data;
+}
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// ==================== FIXED MQ135 FUNCTIONS ====================
+float calibrateMQ135CleanAir() {
+  float cleanAirSum = 0;
+  Serial.println("🔄 Calibrating MQ135 in CLEAN AIR (30s)...");
+  
+  for (int i = 0; i < 60; i++) {
+    int raw = analogRead(MQ135_PIN);
+    cleanAirSum += raw;
+    delay(500);
+    Serial.print(".");
+  }
+  
+  float cleanAirRaw = cleanAirSum / 60.0;
+  float cleanAirPPM = 116.6020682 * pow((cleanAirRaw * (3.3 / 4095.0)), -2.769);
+  
+  Serial.printf("\n✅ Clean Air Baseline: Raw=%.0f | PPM=%.1f\n", cleanAirRaw, cleanAirPPM);
+  float RL = 10.0;
+float voltage = cleanAirRaw * (3.3 / 4095.0);
+float Rs = ((3.3 - voltage) / voltage) * RL;
+
+return Rs / 3.6;   // 3.6 = MQ135 clean air ratio
+}
+
+int calculateAQI(float ppm) {
+
+  // prevent negative AQI
+  ppm = constrain(ppm, 300, 3000);
+
+  if (ppm <= 400) return map(ppm, 300, 400, 20, 50);
+  else if (ppm <= 600) return map(ppm, 400, 600, 50, 100);
+  else if (ppm <= 1000) return map(ppm, 600, 1000, 100, 150);
+  else if (ppm <= 1500) return map(ppm, 1000, 1500, 150, 200);
+  else return map(ppm, 1500, 3000, 200, 300);
+
+}
+
+int readMQ135AQI(float cleanAirBaseline) {
+
+  float rawSum = 0;
+
+  for (int i = 0; i < 40; i++) {
+    rawSum += analogRead(MQ135_PIN);
+    delay(10);
+  }
+
+  float rawAvg = rawSum / 40.0;
+
+  float voltage = rawAvg * (3.3 / 4095.0);
+
+  // Sensor resistance calculation
+  float RL = 10.0; // load resistor (10k)
+  float Rs = ((3.3 - voltage) / voltage) * RL;
+
+  // Clean air resistance
+  float R0 = cleanAirBaseline;
+
+  float ratio = Rs / R0;
+
+  // Correct MQ135 formula
+  float ppm = 116.6020682 * pow(ratio, -2.769);
+
+  int aqi = calculateAQI(ppm);
+
+  Serial.printf("MQ135: Raw=%.0f | V=%.2f | Rs=%.2f | Ratio=%.2f | PPM=%.0f | AQI=%d\n",
+                rawAvg, voltage, Rs, ratio, ppm, aqi);
+
+  return aqi;
+}
+// ==================== DISPLAY ====================
+
+void showDualWeather(const WeatherData& data) {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  
+  // Local vs Online comparison
+  display.setCursor(0, 0);
+  display.print("LT:"); display.print(data.localTemp, 1); display.print("C");
+  display.setCursor(64, 0);
+  display.print("OT:"); display.print(data.onlineTemp, 1); display.print("C");
+  
+  display.setCursor(0, 12);
+  display.print("H:"); display.print(data.humidity, 0); display.print("%");
+  display.setCursor(64, 12);
+  display.print("W:"); display.print(data.onlineWind, 1);
+  
+  display.setCursor(0, 24);
+  display.print("AQI:"); display.print(data.aqi);
+  display.setCursor(64, 24);
+  display.print("Bat:"); display.print(data.batteryPercent); display.print("%");
+  
+  // Icon
+  int x = 105;
+  if (data.rainLocal) display.drawBitmap(x, 0, rainIcon, 8, 8, SSD1306_WHITE);
+  else if (data.aqi < 80) display.drawBitmap(x, 0, sunIcon, 8, 8, SSD1306_WHITE);
+  else display.drawBitmap(x, 0, cloudIcon, 8, 8, SSD1306_WHITE);
+  
+  display.display();
+}
+
+void showForecast(const WeatherData& data) {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.println("3-DAY FORECAST");
+  
+  for (int i = 0; i < 3; i++) {
+    display.setCursor(0, 12 + i * 12);
+    display.print("D"); display.print(i+1);
+    display.print(": "); 
+    display.print(data.forecastMin[i], 0); 
+    display.print("-");
+    display.print(data.forecastMax[i], 0); 
+    display.print("C ");
+    if (data.forecastRain[i] > 50) display.print("rain");
+    display.print(data.forecastRain[i]); display.print("%");
+  }
+  display.display();
+}
+
+// ==================== THINGSPEAK (8 FIELDS) ====================
+void sendToThingSpeak(const WeatherData& data) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  
+  HTTPClient http;
+  String url = "http://api.thingspeak.com/update?api_key=" + THINGSPEAK_API_KEY;
+  
+  // FIELD 1-4: LOCAL SENSORS
+  url += "&field1=" + String(data.localTemp, 1);           // Local Temp
+  url += "&field2=" + String(data.humidity, 1);            // Humidity
+  url += "&field3=" + String(data.aqi);                    // AQI
+  url += "&field4=" + String(data.batteryPercent);         // Battery %
+  
+  // FIELD 5-8: ONLINE WEATHER
+  url += "&field5=" + String(data.onlineTemp, 1);          // Online Temp
+  url += "&field6=" + String(data.onlineWind, 1);          // Online Wind
+  url += "&field7=" + String(data.forecastMax[0], 1);      // Tomorrow Max
+  url += "&field8=" + String(data.forecastRain[0]);        // Tomorrow Rain %
+  
+  http.begin(url);
+  int code = http.GET();
+  Serial.print("📡 ThingSpeak (8 fields): "); 
+  Serial.println(code > 0 ? "OK" : "Failed");
+  http.end();
+}
+
+// ==================== TELEGRAM (COMPLETE REPORT) ====================
+void sendTelegramReport(const WeatherData& data, float rainProb) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  
+  String message = "🌤️ *SMART WEATHER AI STATION*\n\n";
+  
+  // LOCAL SENSORS
+  message += "📍 *LOCAL SENSORS:*\n";
+  message += "🌡️ Temp: `" + String(data.localTemp, 1) + "°C`\n";
+  message += "💧 Humidity: `" + String(data.humidity, 0) + "%`\n";
+  message += "🌫️ AQI: `" + String(data.aqi) + "`\n";
+  message += "🌧️ Rain: " + String(data.rainLocal ? "YES" : "NO") + "\n";
+  message += "🔋 Battery: `" + String(data.batteryPercent) + "%`\n\n";
+  
+  // ONLINE WEATHER
+  message += "🌐 *ONLINE WEATHER (Open-Meteo):*\n";
+  message += "🌡️ Temp: `" + String(data.onlineTemp, 1) + "°C`\n";
+  message += "💨 Wind: `" + String(data.onlineWind, 1) + " km/h`\n\n";
+  
+  // AI PREDICTION
+  message += "🤖 *AI Rain Probability: " + String(rainProb, 0) + "%*\n\n";
+  
+  // 3-DAY FORECAST
+  message += "📅 *3-DAY FORECAST:*\n";
+  for (int i = 0; i < 3; i++) {
+    message += "D" + String(i+1) + ": ";
+    message += String(data.forecastMin[i], 0) + "-" + String(data.forecastMax[i], 0);
+    message += "°C | " + String(data.forecastRain[i]) + "% rain\n";
+  }
+  message += "\n";
+  ////////////////////////////////////////////////////////////////////
+// Add this BEFORE the existing "ALERTS" section in sendTelegramReport()
+message += "\n🧠 *TODAY'S ADVICE:*\n";
+if (rainProb > 50) message += "☔ Carry umbrella\n";
+if (data.aqi > 100) message += "😷 Wear mask if sensitive\n";
+if (data.localTemp > 35) message += "💧 Stay hydrated\n";
+if (data.humidity > 80) message += "🌬️ Use dehumidifier\n";
+////////////////////////////////////////////////////////////////
+  // ALERTS
+  if (data.aqi > 150) message += "⚠️ *Air Unhealthy*\n";
+  if (rainProb > 70) message += "☔ *Carry RainCoat*\n";
+  if (data.localTemp > 38) message += "🔥 *Heat Warning*\n";
+  if (data.batteryPercent < 20) message += "🔋 *Low Battery*\n";
+ bool weatherSafe = rainProb < 50 && data.aqi < 100;
+bool comfortSafe = data.localTemp < 35 && data.humidity < 80;
+bool batterySafe = data.batteryPercent > 20;
+
+if (weatherSafe && comfortSafe && batterySafe)
+  message += "✅ *ALL GOOD*\n";
+
+
+  if (bot.sendMessage(CHAT_ID, message, "Markdown")) {
+    Serial.println("✅ Telegram report sent!");
+  }
+}
+
+// ==================== MAIN FUNCTIONS ====================
+
+String getTrend(float temp) {
+  if (temp > lastTemp + 0.5) return "Temp Rising";
+  if (temp < lastTemp - 0.5) return "Temp Dropping";
+  return "Temp Stable";
+}
+
+void showTrend(const String& trend) {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 25);
+  display.println("Trend: " + trend);
+  display.display();
+}
+///////////////////////////////////////////////////////////////////
+void checkImmediateAlerts(const WeatherData& data, float rainProb, unsigned long now) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  
+  // 🌧️ RAIN ALERT (Immediate + Smart Suggestion)
+  if (rainProb > 70 && !rainAlertActive) {
+    if (now - lastRainAlert > ALERT_COOLDOWN_INDIVIDUAL) {
+      sendRainAlert(data, rainProb);
+      rainAlertActive = true;
+      lastRainAlert = now;
+    }
+  } else if (rainProb < 50) {
+    rainAlertActive = false;  // Reset when condition clears
+  }
+  
+  // 🌫️ AQI ALERT
+  if (data.aqi > 150 && !aqiAlertActive) {
+    if (now - lastAQIAlert > ALERT_COOLDOWN_INDIVIDUAL) {
+      sendAQIAlert(data);
+      aqiAlertActive = true;
+      lastAQIAlert = now;
+    }
+  } else if (data.aqi < 120) {
+    aqiAlertActive = false;
+  }
+  
+  // 🔥 TEMPERATURE ALERT
+  if (data.localTemp > 38 && !tempAlertActive) {
+    if (now - lastTempAlert > ALERT_COOLDOWN_INDIVIDUAL) {
+      sendTempAlert(data);
+      tempAlertActive = true;
+      lastTempAlert = now;
+    }
+  } else if (data.localTemp < 35) {
+    tempAlertActive = false;
+  }
+  
+  // 🔋 BATTERY ALERT
+  if (data.batteryPercent < 15 && !batteryAlertActive) {
+    if (now - lastBatteryAlert > ALERT_COOLDOWN_INDIVIDUAL) {
+      sendBatteryAlert(data);
+      batteryAlertActive = true;
+      lastBatteryAlert = now;
+    }
+  } else if (data.batteryPercent > 25) {
+    batteryAlertActive = false;
+  }
+}
+////////////////////////////////////////////////////////////////////////////////////////
+void sendRainAlert(const WeatherData& data, float rainProb) {
+  String message = "☔ *URGENT RAIN ALERT!*\n\n";
+  message += "🌧️ *Rain Probability: " + String(rainProb, 0) + "%*\n";
+  message += "💧 Local Rain Sensor: " + String(data.rainLocal ? "DETECTED" : "NO") + "\n";
+  message += "🌡️ Temp: " + String(data.localTemp, 1) + "°C | 💧 Humidity: " + String(data.humidity, 0) + "%\n\n";
+  
+  message += "🧠 *SMART SUGGESTIONS:*\n";
+  message += "✅ *Take UMBRELLA immediately*\n";
+  message += "✅ *Avoid outdoor activities*\n";
+  message += "✅ *Check windows/doors*\n";
+  if (data.onlineWind > 15) message += "💨 *High wind - Secure loose objects*\n";
+  
+  bot.sendMessage(CHAT_ID, message, "Markdown");
+  Serial.println("🚨 RAIN ALERT SENT!");
+}
+
+void sendAQIAlert(const WeatherData& data) {
+  String message = "🌫️ *AIR QUALITY ALERT!*\n\n";
+  message += "⚠️ *AQI: " + String(data.aqi) + " (UNHEALTHY)*\n";
+  message += "🌡️ Temp: " + String(data.localTemp, 1) + "°C\n\n";
+  
+  message += "🧠 *HEALTH ADVICE:*\n";
+  if (data.aqi > 200) {
+    message += "🚨 *Sensitive groups STAY INDOORS*\n";
+    message += "✅ Use N95 mask if outside\n";
+  } else {
+    message += "⚠️ Limit outdoor activities\n";
+    message += "✅ Wear mask outdoors\n";
+  }
+  message += "✅ Keep windows closed\n";
+  message += "✅ Use air purifier\n";
+  
+  bot.sendMessage(CHAT_ID, message, "Markdown");
+  Serial.println("🚨 AQI ALERT SENT!");
+}
+
+void sendTempAlert(const WeatherData& data) {
+  String message = "🔥 *HEATWAVE ALERT!*\n\n";
+  message += "🌡️ *Temperature: " + String(data.localTemp, 1) + "°C*\n";
+  message += "💧 Humidity: " + String(data.humidity, 0) + "%\n\n";
+  
+  message += "🧠 *HEAT SAFETY TIPS:*\n";
+  message += "✅ *Drink plenty of water*\n";
+  message += "✅ Avoid direct sunlight\n";
+  message += "✅ Wear light clothing\n";
+  message += "✅ Stay in shaded areas\n";
+  
+  bot.sendMessage(CHAT_ID, message, "Markdown");
+  Serial.println("🚨 TEMP ALERT SENT!");
+}
+
+void sendBatteryAlert(const WeatherData& data) {
+  String message = "🔋 *CRITICAL BATTERY ALERT!*\n\n";
+  message += "⚡ Battery: " + String(data.batteryPercent) + "%\n";
+  message += "🔌 Voltage: " + String(data.battery, 2) + "V\n\n";
+  
+  message += "⚠️ *ACTION REQUIRED:*\n";
+  message += "✅ Charge station IMMEDIATELY\n";
+  message += "✅ Check power connections\n";
+  message += "✅ Replace battery if needed\n";
+  
+  bot.sendMessage(CHAT_ID, message, "Markdown");
+  Serial.println("🚨 BATTERY ALERT SENT!");
+}
+
+// ==================== SETUP & LOOP ====================
+
+void setup() {
+  Serial.begin(115200);
+  delay(2000);
+  Serial.println("\n🚀 SMART WEATHER AI STATION v2.1");
+  Serial.println("LOCAL + ONLINE WEATHER | 8 ThingSpeak Fields");
+  Serial.println("==============================================\n");
+  
+pinMode(RAIN_PIN, INPUT_PULLUP);  
+  // ... existing code until MQ135 warmup ...
+  
+  // MQ135 warmup
+  Serial.println("⏳ MQ135 warming up (30s)...");
+  delay(30000);
+  
+  // 🔥 CALIBRATE MQ135 (ONLY ONCE)
+  mq135CleanAirBaseline = calibrateMQ135CleanAir();
+
+  // OLED
+  Wire.begin(21, 22);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("❌ OLED failed!");
+    while(1);
+  }
+  
+  // Boot screen
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(5, 20);
+  display.println("LOCAL + ONLINE");
+  display.setCursor(25, 35);
+  display.println("WEATHER v2.1");
+  display.display();
+  delay(3000);
+  
+  dht.begin();
+  connectWiFi();
+  
+  Serial.println("✅ READY!\n");
+}
+
+void loop() {
+  unsigned long now = millis();
+  
+  // WiFi check
+  if (now - lastWiFiCheck > WIFI_CHECK_INTERVAL) {
+    if (WiFi.status() != WL_CONNECTED) connectWiFi();
+    lastWiFiCheck = now;
+  }
+  
+  // Read sensors
+  WeatherData data = readAllSensors();
+  
+  // Get online weather
+  getOnlineWeather(data);
+  
+  // Predictions
+  float rainProb = predictRain(data.localTemp, data.humidity, data.onlineWind, data.rainLocal);
+  String trend = getTrend(data.localTemp);
+  lastTemp = data.localTemp;
+  // Display
+  showDualWeather(data);
+  delay(7000);
+  showForecast(data);
+  delay(7000);
+  showTrend(trend);
+ // delay(1000);
+  
+  // UPLOAD EVERYTHING
+  if (WiFi.status() == WL_CONNECTED) {
+    sendToThingSpeak(data);  // 8 FIELDS: Local + Online
+  }
+  
+  // Telegram
+ // ==================== IMMEDIATE ALERT SYSTEM ====================
+checkImmediateAlerts(data, rainProb, now);
+
+// Regular scheduled report (keep this)
+if (now - lastTelegramTime > TELEGRAM_INTERVAL) {
+  sendTelegramReport(data, rainProb);
+  lastTelegramTime = now;
+}
+//////////////////////////////////////////////////////
+  
+  Serial.printf("✅ Local:%.1f°C | Online:%.1f°C | AQI:%d | RainProb:%.0f%%\n\n", 
+                data.localTemp, data.onlineTemp, data.aqi, rainProb);
+  
+  delay(30000);  // 30s cycle
+}
