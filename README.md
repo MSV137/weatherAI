@@ -1,0 +1,1 @@
+This project promotes open-source hardware using the ESP32 Arduino ecosystem and aligns with FOSSEE’s goals for open hardware and IoT innovation in smart city sustainability. Future work includes eSim simulation of sensor circuits for migration to open EDA tools. 
